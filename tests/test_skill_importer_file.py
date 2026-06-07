@@ -57,3 +57,154 @@ def test_parse_zip_bundle_strips_bom_on_skill_md():
     assert files["SKILL.md"].startswith("---")
     assert not files["SKILL.md"].startswith("\ufeff")
     assert files["scripts/build.sh"].startswith("\ufeff")
+
+
+# ---------- Task 2: contract + safety + size + edge cases ----------
+
+import pytest
+
+from services.memory.skill_importer import (
+    MAX_FILE_BYTES,
+    MAX_FILES,
+    SkillImportError,
+)
+
+
+# ---------- SKILL.md contract ----------
+
+def test_parse_zip_bundle_rejects_missing_skill_md():
+    blob = _zip_bytes({"scripts/build.sh": "echo hi\n"})
+    with pytest.raises(SkillImportError, match="must contain SKILL.md"):
+        parse_zip_bundle(blob)
+
+
+def test_parse_zip_bundle_rejects_skill_md_in_subfolder():
+    blob = _zip_bytes({"subdir/SKILL.md": "---\nname: x\n---\nbody"})
+    with pytest.raises(SkillImportError, match="at the root, not in a subfolder"):
+        parse_zip_bundle(blob)
+
+
+def test_parse_zip_bundle_rejects_duplicate_skill_md_root_and_nested():
+    blob = _zip_bytes({
+        "SKILL.md": "---\nname: x\n---\nbody",
+        "extra/SKILL.md": "---\nname: y\n---\nbody",
+    })
+    with pytest.raises(SkillImportError, match="exactly one SKILL.md"):
+        parse_zip_bundle(blob)
+
+
+# ---------- path safety ----------
+
+def test_parse_zip_bundle_rejects_parent_traversal():
+    blob = _zip_bytes({
+        "SKILL.md": "---\nname: x\n---\nbody",
+        "../etc/passwd": "x",
+    })
+    with pytest.raises(SkillImportError, match="Unsafe"):
+        parse_zip_bundle(blob)
+
+
+def test_parse_zip_bundle_rejects_absolute_path():
+    blob = _zip_bytes({
+        "SKILL.md": "---\nname: x\n---\nbody",
+        "/etc/passwd": "x",
+    })
+    with pytest.raises(SkillImportError, match="Unsafe"):
+        parse_zip_bundle(blob)
+
+
+def test_parse_zip_bundle_rejects_too_long_path():
+    long_name = "a" * 201
+    blob = _zip_bytes({
+        "SKILL.md": "---\nname: x\n---\nbody",
+        f"{long_name}.md": "x",
+    })
+    with pytest.raises(SkillImportError, match="too-long"):
+        parse_zip_bundle(blob)
+
+
+# ---------- size limits ----------
+
+def test_parse_zip_bundle_rejects_oversized_single_file():
+    blob = _zip_bytes({
+        "SKILL.md": "---\nname: x\n---\nbody",
+        "huge.md": "x" * (MAX_FILE_BYTES + 1),
+    })
+    with pytest.raises(SkillImportError, match="File too large"):
+        parse_zip_bundle(blob)
+
+
+def test_parse_zip_bundle_rejects_oversized_total():
+    entries = {"SKILL.md": "---\nname: x\n---\nbody"}
+    for i in range(64):
+        entries[f"f{i}.md"] = "x" * 32_000
+    blob = _zip_bytes(entries)
+    with pytest.raises(SkillImportError, match="exceeds total size"):
+        parse_zip_bundle(blob)
+
+
+def test_parse_zip_bundle_rejects_too_many_files():
+    entries = {"SKILL.md": "---\nname: x\n---\nbody"}
+    for i in range(MAX_FILES + 1):
+        entries[f"f{i}.md"] = "x"
+    blob = _zip_bytes(entries)
+    with pytest.raises(SkillImportError, match="too many files"):
+        parse_zip_bundle(blob)
+
+
+# ---------- edge cases ----------
+
+def test_parse_zip_bundle_skips_macosx_resource_forks():
+    """__MACOSX/._SKILL.md and dotfiles in zip are silently dropped."""
+    blob = _zip_bytes({
+        "__MACOSX/._SKILL.md": "junk",
+        "._junk.md": "junk",
+        "SKILL.md": "---\nname: x\n---\nbody",
+    })
+    files = parse_zip_bundle(blob)
+    assert files == {"SKILL.md": "---\nname: x\n---\nbody"}
+
+
+def test_parse_zip_bundle_rejects_non_text_entry():
+    blob = _zip_bytes({
+        "SKILL.md": "---\nname: x\n---\nbody",
+        "icon.png": "\x89PNG\r\n\x1a\n",
+    })
+    with pytest.raises(SkillImportError, match="Non-text file"):
+        parse_zip_bundle(blob)
+
+
+def test_parse_zip_bundle_rejects_non_utf8_entry():
+    blob = _zip_bytes({
+        "SKILL.md": "---\nname: x\n---\nbody",
+        "scripts/build.sh": b"\xff\xfe bad bytes",
+    })
+    with pytest.raises(SkillImportError, match="not valid UTF-8"):
+        parse_zip_bundle(blob)
+
+
+def test_parse_zip_bundle_rejects_corrupt_zip():
+    with pytest.raises(zipfile.BadZipFile):
+        parse_zip_bundle(b"this is not a zip file at all")
+
+
+def test_parse_zip_bundle_rejects_encrypted_entry():
+    """Stdlib raises RuntimeError on encrypted entries — surface as SkillImportError."""
+    import unittest.mock as mock
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("SKILL.md", "---\nname: x\n---\nbody")
+    blob = buf.getvalue()
+    with mock.patch("zipfile.ZipFile.read", side_effect=RuntimeError("encrypted")):
+        with pytest.raises(SkillImportError, match="Encrypted"):
+            parse_zip_bundle(blob)
+
+
+def test_parse_zip_bundle_rejects_duplicate_entry():
+    """Two zips entries with the same path → 400 (no silent overwrite)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("SKILL.md", "---\nname: x\n---\nbody")
+        zf.writestr("SKILL.md", "different content")
+    with pytest.raises(SkillImportError, match="Duplicate entry"):
+        parse_zip_bundle(buf.getvalue())
