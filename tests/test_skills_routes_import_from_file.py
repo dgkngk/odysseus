@@ -10,6 +10,7 @@ from fastapi import HTTPException, Request, UploadFile
 from fastapi.datastructures import State
 
 from routes.skills_routes import setup_skills_routes
+from services.memory.skill_importer import SkillImportError
 from services.memory.skills import SkillsManager
 
 
@@ -125,7 +126,7 @@ async def test_import_from_file_rejects_unsupported_type(tmp_path):
     router = setup_skills_routes(sm)
     fn = _endpoint(router, "/api/skills/import-from-file")
 
-    file = _upload("evil.pdf", b"%PDF-1.4 junk", content_type="application/pdf")
+    file = _upload("evil.exe", b"\x00\x01\x02")
     with pytest.raises(HTTPException) as exc:
         await fn(_request("alice"), file)
     assert exc.value.status_code == 400
@@ -183,3 +184,96 @@ async def test_import_from_file_rejects_oversized_upload(tmp_path):
     with pytest.raises(HTTPException) as exc:
         await fn(_request("alice"), file)
     assert exc.value.status_code == 413
+
+
+# ---------- T7: docs path (distillation) ----------
+
+import unittest.mock as mock
+
+
+@pytest.mark.asyncio
+async def test_import_from_file_pdf_triggers_distillation(tmp_path):
+    """PDF upload → text extract → LLM distill → import."""
+    sm = SkillsManager(str(tmp_path))
+    router = setup_skills_routes(sm)
+    fn = _endpoint(router, "/api/skills/import-from-file")
+
+    skill_md = textwrap.dedent("""\
+        ---
+        name: distilled
+        description: distilled from a PDF
+        ---
+        ## Procedure
+        1. step a
+    """)
+
+    # Patch: extract_upload_to_text returns pre-extracted text, distill returns the bundle.
+    with mock.patch("routes.skills_routes.extract_upload_to_text", return_value="PDF TEXT"), \
+         mock.patch("routes.skills_routes.resolve_endpoint", return_value=("http://llm/url", "model-x", {"Authorization": "Bearer test"})), \
+         mock.patch("routes.skills_routes.distill_document_to_bundle", new=mock.AsyncMock(return_value=({"SKILL.md": skill_md}, "distilled"))):
+        file = _upload("doc.pdf", b"%PDF-1.4 fake", content_type="application/pdf")
+        result = await fn(_request("alice"), file)
+
+    assert result["ok"] is True
+    assert result["skill"]["name"] == "distilled"
+    assert result["files"] == 1
+
+
+@pytest.mark.asyncio
+async def test_import_from_file_docx_triggers_distillation(tmp_path):
+    """docx upload → markitdown extract → LLM distill → import."""
+    sm = SkillsManager(str(tmp_path))
+    router = setup_skills_routes(sm)
+    fn = _endpoint(router, "/api/skills/import-from-file")
+
+    skill_md = textwrap.dedent("""\
+        ---
+        name: docx-distilled
+        description: distilled from a docx
+        ---
+        ## Procedure
+        1. x
+    """)
+
+    with mock.patch("routes.skills_routes.extract_upload_to_text", return_value="DOCX TEXT"), \
+         mock.patch("routes.skills_routes.resolve_endpoint", return_value=("http://llm/url", "model-x", {"Authorization": "Bearer test"})), \
+         mock.patch("routes.skills_routes.distill_document_to_bundle", new=mock.AsyncMock(return_value=({"SKILL.md": skill_md}, "docx-distilled"))):
+        file = _upload("doc.docx", b"PK\x03\x04 fake", content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        result = await fn(_request("bob"), file)
+
+    assert result["ok"] is True
+    assert result["skill"]["name"] == "docx-distilled"
+
+
+@pytest.mark.asyncio
+async def test_import_from_file_no_utility_model_returns_400(tmp_path):
+    """No utility model configured → 400 with friendly message (V22)."""
+    sm = SkillsManager(str(tmp_path))
+    router = setup_skills_routes(sm)
+    fn = _endpoint(router, "/api/skills/import-from-file")
+
+    # extract_upload_to_text is mocked so the test isolates the resolve_endpoint branch.
+    with mock.patch("routes.skills_routes.extract_upload_to_text", return_value="text"), \
+         mock.patch("routes.skills_routes.resolve_endpoint", return_value=("", "", {})):
+        file = _upload("doc.pdf", b"%PDF-1.4 fake", content_type="application/pdf")
+        with pytest.raises(HTTPException) as exc:
+            await fn(_request("alice"), file)
+    assert exc.value.status_code == 400
+    assert "utility model" in exc.value.detail.lower()
+
+
+@pytest.mark.asyncio
+async def test_import_from_file_distill_failure_returns_400(tmp_path):
+    """DistillDocumentToBundle raises SkillImportError → 400 (V30)."""
+    sm = SkillsManager(str(tmp_path))
+    router = setup_skills_routes(sm)
+    fn = _endpoint(router, "/api/skills/import-from-file")
+
+    with mock.patch("routes.skills_routes.extract_upload_to_text", return_value="text"), \
+         mock.patch("routes.skills_routes.resolve_endpoint", return_value=("http://llm/url", "model-x", {"Authorization": "Bearer test"})), \
+         mock.patch("routes.skills_routes.distill_document_to_bundle", new=mock.AsyncMock(side_effect=SkillImportError("model returned junk"))):
+        file = _upload("doc.pdf", b"%PDF-1.4 fake", content_type="application/pdf")
+        with pytest.raises(HTTPException) as exc:
+            await fn(_request("alice"), file)
+    assert exc.value.status_code == 400
+    assert "model returned junk" in exc.value.detail

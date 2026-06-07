@@ -22,7 +22,12 @@ from services.memory.skill_importer import (
     SkillImportError, parse_zip_bundle, pick_skill_md,
 )
 from services.memory.skill_format import Skill, _skill_has_minimum_content
+from services.memory.skill_from_document import (
+    distill_document_to_bundle,
+    extract_upload_to_text,
+)
 from src.auth_helpers import get_current_user
+from src.endpoint_resolver import resolve_endpoint
 from src.upload_limits import read_upload_limited
 from core.middleware import require_admin
 
@@ -1275,8 +1280,10 @@ def setup_skills_routes(skills_manager: SkillsManager) -> APIRouter:
                     files = parse_zip_bundle(blob)
                 except zipfile.BadZipFile:
                     raise HTTPException(400, "File is not a valid zip archive") from None
+            elif ext in (".pdf", ".docx", ".epub", ".txt", ".markdown") or ct.startswith("application/pdf"):
+                files = await _distill_document(blob, name, user)
             else:
-                raise HTTPException(400, "Unsupported file type. Use .md or .zip")
+                raise HTTPException(400, "Unsupported file type. Use .md, .zip, .pdf, .docx, .epub, .txt, or .markdown")
         except SkillImportError as e:
             raise HTTPException(400, str(e)) from e
         except HTTPException:
@@ -1305,7 +1312,7 @@ def setup_skills_routes(skills_manager: SkillsManager) -> APIRouter:
         logger.info(
             "skill file import: file=%s files=%d owner=%s skill=%s via=%s",
             file.filename, len(files), user, entry.get("name"),
-            "md" if ext == ".md" else "zip",
+            "md" if ext == ".md" else "zip" if ext == ".zip" else "distill",
         )
         _fire_skill_added(user)
         return {"ok": True, "skill": entry, "files": len(files)}
@@ -1664,3 +1671,24 @@ def _decode_md(blob: bytes) -> dict:
     if text.startswith("\ufeff"):
         text = text[1:]
     return {"SKILL.md": text}
+
+
+async def _distill_document(blob: bytes, filename: str, user: Optional[str]) -> dict:
+    """Extract text from a document and run single- or multi-pass LLM distillation.
+
+    V22: returns 400 if no utility model is configured.
+    V30: returns 400 on SkillImportError from the distiller.
+    """
+    if not blob:
+        raise SkillImportError("empty upload")
+    text = extract_upload_to_text(blob, filename)
+    url, model, headers = resolve_endpoint("utility", owner=user)
+    if not url or not model:
+        raise HTTPException(
+            400,
+            "No utility model configured. Set a utility model in Settings to import documents.",
+        )
+    files, _slug = await distill_document_to_bundle(
+        text, url=url, model=model, headers=headers, source_name=filename,
+    )
+    return files
