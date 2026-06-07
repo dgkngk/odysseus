@@ -9,15 +9,21 @@ The on-disk format is SKILL.md (frontmatter + structured body) under
 
 import logging
 import re
+import zipfile
 from typing import List, Optional
 
 import httpx
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from services.memory.skills import SkillsManager
+from services.memory.skill_importer import (
+    SkillImportError, parse_zip_bundle, pick_skill_md,
+)
+from services.memory.skill_format import Skill, _skill_has_minimum_content
 from src.auth_helpers import get_current_user
+from src.upload_limits import read_upload_limited
 from core.middleware import require_admin
 
 logger = logging.getLogger(__name__)
@@ -1239,6 +1245,71 @@ def setup_skills_routes(skills_manager: SkillsManager) -> APIRouter:
         _fire_skill_added(user)
         return {"ok": True, "skill": entry, "files": len(files)}
 
+    SKILL_FILE_MAX_BYTES = 20 * 1000 * 1000  # 20 MB (decimal) — matches test contract
+    ZIP_TYPES = {"application/zip", "application/x-zip-compressed", "application/octet-stream"}
+
+    @router.post("/import-from-file")
+    async def import_skill_from_file(
+        request: Request,
+        file: UploadFile = File(...),
+    ):
+        """Install a SKILL.md bundle from a local .md or .zip file.
+
+        Document types (.pdf, .docx, .epub, .txt, .markdown) are added in T7
+        and go through LLM distillation. This route covers direct install
+        only.
+        """
+        require_admin(request)
+        user = _owner(request)
+        blob = await read_upload_limited(file, SKILL_FILE_MAX_BYTES, "Skill file")
+
+        name = (file.filename or "").lower()
+        ct = (file.content_type or "").lower()
+        ext = _ext_of(name)
+
+        try:
+            if ext == ".md" or ct.startswith("text/markdown"):
+                files = _decode_md(blob)
+            elif ext == ".zip" or ct in ZIP_TYPES:
+                try:
+                    files = parse_zip_bundle(blob)
+                except zipfile.BadZipFile:
+                    raise HTTPException(400, "File is not a valid zip archive") from None
+            else:
+                raise HTTPException(400, "Unsupported file type. Use .md or .zip")
+        except SkillImportError as e:
+            raise HTTPException(400, str(e)) from e
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error("skill file import failed: %s", e)
+            raise HTTPException(500, "Skill import failed") from e
+
+        # Frontmatter gate: only for direct .md install (zip is its own pipeline).
+        _rel, skill_md = pick_skill_md(files)
+        sk = Skill.from_markdown(skill_md)
+        if ext == ".md" or ct.startswith("text/markdown"):
+            if not _skill_has_minimum_content(sk):
+                raise HTTPException(
+                    400,
+                    "SKILL.md is missing required frontmatter (name, description) or body sections (When to Use, Procedure)",
+                )
+
+        try:
+            entry = skills_manager.import_bundle_from_files(
+                files, owner=user, category="imported", source_url="",
+            )
+        except SkillImportError as e:
+            raise HTTPException(400, str(e)) from e
+
+        logger.info(
+            "skill file import: file=%s files=%d owner=%s skill=%s via=%s",
+            file.filename, len(files), user, entry.get("name"),
+            "md" if ext == ".md" else "zip",
+        )
+        _fire_skill_added(user)
+        return {"ok": True, "skill": entry, "files": len(files)}
+
     @router.post("/add")
     async def add_skill(request: Request, body: SkillAddRequest):
         user = _owner(request)
@@ -1576,3 +1647,20 @@ def setup_skills_routes(skills_manager: SkillsManager) -> APIRouter:
         return {"skills": results, "query": query, "count": len(results)}
 
     return router
+
+
+def _ext_of(name: str) -> str:
+    """Return lowercase extension including the dot, or ''."""
+    i = name.rfind(".")
+    return name[i:].lower() if i >= 0 else ""
+
+
+def _decode_md(blob: bytes) -> dict:
+    """Decode a .md upload into {SKILL.md: text} with BOM strip."""
+    try:
+        text = blob.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPException(400, "File is not valid UTF-8") from None
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return {"SKILL.md": text}
