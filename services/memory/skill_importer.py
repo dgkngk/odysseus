@@ -314,11 +314,11 @@ def parse_zip_bundle(blob: bytes) -> Dict[str, str]:
             if info.filename.startswith("/") or info.filename.startswith("\\"):
                 raise SkillImportError(f"Unsafe or too-long path in zip: {info.filename!r}")
             rel = info.filename.replace("\\", "/").lstrip("/")
-            parts = PurePosixPath(rel).parts
-            if ".." in parts or any(p == "" for p in parts) or len(rel) > MAX_FILENAME_CHARS:
+            rel = _safe_relpath(rel)
+            if len(rel) > MAX_FILENAME_CHARS:
                 raise SkillImportError(f"Unsafe or too-long path in zip: {rel!r}")
-            top = parts[0] if parts else ""
-            if top == "__MACOSX" or any(p.startswith("._") for p in parts):
+            top = rel.split("/")[0] if rel else ""
+            if top == "__MACOSX" or any(p.startswith("._") for p in rel.split("/")):
                 continue
             if rel in seen_keys:
                 raise SkillImportError(f"Duplicate entry in zip: {rel}")

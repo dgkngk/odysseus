@@ -1258,11 +1258,11 @@ def setup_skills_routes(skills_manager: SkillsManager) -> APIRouter:
         request: Request,
         file: UploadFile = File(...),
     ):
-        """Install a SKILL.md bundle from a local .md or .zip file.
+        """Install a SKILL.md bundle from a local file.
 
-        Document types (.pdf, .docx, .epub, .txt, .markdown) are added in T7
-        and go through LLM distillation. This route covers direct install
-        only.
+        3-way dispatch: .md → direct install with frontmatter gate;
+        .zip → parse_zip_bundle; .pdf/.docx/.epub/.txt/.markdown → text
+        extract + LLM distillation (requires a configured utility model).
         """
         require_admin(request)
         user = _owner(request)
@@ -1293,13 +1293,16 @@ def setup_skills_routes(skills_manager: SkillsManager) -> APIRouter:
             raise HTTPException(500, "Skill import failed") from e
 
         # Frontmatter gate: only for direct .md install (zip is its own pipeline).
-        _rel, skill_md = pick_skill_md(files)
-        sk = Skill.from_markdown(skill_md)
+        try:
+            _rel, skill_md = pick_skill_md(files)
+            sk = Skill.from_markdown(skill_md)
+        except SkillImportError as e:
+            raise HTTPException(400, str(e)) from e
         if ext == ".md" or ct.startswith("text/markdown"):
             if not _skill_has_minimum_content(sk):
                 raise HTTPException(
                     400,
-                    "SKILL.md is missing required frontmatter (name, description) or body sections (When to Use, Procedure)",
+                    "SKILL.md is missing required frontmatter — must have at least 2 of: real name, description, when_to_use, procedure",
                 )
 
         try:

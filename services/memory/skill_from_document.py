@@ -65,40 +65,49 @@ _MERGE_PROMPT = (
 
 
 def extract_document_text(path: str, ext: str) -> str:
-    """Extract plain/markdown text from a document on disk."""
+    """Extract plain/markdown text from a document on disk.
+
+    Raises SkillImportError on extraction failures (PDF corrupt, file not
+    found, permission denied, etc.) so the route can surface them as 400.
+    """
     ext = (ext or "").lower()
-    if ext == ".pdf":
-        from src.personal_docs import extract_pdf_text
-
-        text = extract_pdf_text(path)
-        if not text.strip():
-            from src.document_processor import _process_pdf, strip_pdf_content_marker
-
-            text = strip_pdf_content_marker(_process_pdf(path))
-        return (text or "").strip()
-
-    if ext in {".docx", ".epub"}:
-        from src.markitdown_runtime import convert_to_markdown, is_markitdown_format
-
-        if is_markitdown_format(path):
-            md = convert_to_markdown(path)
-            if md and md.strip():
-                return md.strip()
-        raise SkillImportError(
-            "Office/EPUB extraction requires markitdown "
-            "(pip install -r requirements-optional.txt)"
-        )
-
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    except UnicodeDecodeError:
-        from charset_normalizer import detect
+        if ext == ".pdf":
+            from src.personal_docs import extract_pdf_text
 
-        with open(path, "rb") as f:
-            raw = f.read()
-        encoding = (detect(raw) or {}).get("encoding") or "utf-8"
-        return raw.decode(encoding, errors="replace").strip()
+            text = extract_pdf_text(path)
+            if not text.strip():
+                from src.document_processor import _process_pdf, strip_pdf_content_marker
+
+                text = strip_pdf_content_marker(_process_pdf(path))
+            return (text or "").strip()
+
+        if ext in {".docx", ".epub"}:
+            from src.markitdown_runtime import convert_to_markdown, is_markitdown_format
+
+            if is_markitdown_format(path):
+                md = convert_to_markdown(path)
+                if md and md.strip():
+                    return md.strip()
+            raise SkillImportError(
+                "Office/EPUB extraction requires markitdown "
+                "(pip install -r requirements-optional.txt)"
+            )
+
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except UnicodeDecodeError:
+            from charset_normalizer import detect
+
+            with open(path, "rb") as f:
+                raw = f.read()
+            encoding = (detect(raw) or {}).get("encoding") or "utf-8"
+            return raw.decode(encoding, errors="replace").strip()
+    except Exception as e:
+        if isinstance(e, SkillImportError):
+            raise
+        raise SkillImportError(f"Document text extraction failed: {e}") from e
 
 
 def _cap_extracted(text: str) -> str:

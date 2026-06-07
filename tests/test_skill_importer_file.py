@@ -100,7 +100,7 @@ def test_parse_zip_bundle_rejects_parent_traversal():
         "SKILL.md": "---\nname: x\n---\nbody",
         "../etc/passwd": "x",
     })
-    with pytest.raises(SkillImportError, match="Unsafe"):
+    with pytest.raises(SkillImportError, match="unsafe"):
         parse_zip_bundle(blob)
 
 
@@ -119,7 +119,7 @@ def test_parse_zip_bundle_rejects_too_long_path():
         "SKILL.md": "---\nname: x\n---\nbody",
         f"{long_name}.md": "x",
     })
-    with pytest.raises(SkillImportError, match="too-long"):
+    with pytest.raises(SkillImportError, match="too-long path"):
         parse_zip_bundle(blob)
 
 

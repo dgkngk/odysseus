@@ -1829,6 +1829,7 @@ async function importSkillFromUrl() {
     document.getElementById('skill-import-file')?.click();
     return;
   }
+  _importing = true;
   const btn = document.getElementById('skill-import-url-btn');
   if (btn) btn.disabled = true;
   try {
@@ -1848,6 +1849,7 @@ async function importSkillFromUrl() {
     uiModule.showError('Import failed: ' + err.message);
   } finally {
     if (btn) btn.disabled = false;
+    _importing = false;
   }
 }
 
