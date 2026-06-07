@@ -1,10 +1,13 @@
 """Import SKILL.md bundles from public GitHub (or skills.sh → GitHub) URLs."""
 from __future__ import annotations
 
+import io
 import logging
 import os
 import re
+import zipfile
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
@@ -17,6 +20,7 @@ logger = logging.getLogger(__name__)
 MAX_FILES = 64
 MAX_TOTAL_BYTES = 2_000_000
 MAX_FILE_BYTES = 400_000
+MAX_FILENAME_CHARS = 200
 ALLOWED_SUFFIXES = (
     ".md", ".txt", ".json", ".yaml", ".yml", ".py", ".sh", ".toml",
     ".js", ".ts", ".css", ".html", ".xml", ".csv",
@@ -281,3 +285,69 @@ def pick_skill_md(files: Dict[str, str]) -> Tuple[str, str]:
 
 def default_category_from_source(src: ResolvedSource) -> str:
     return "imported"
+
+
+def parse_zip_bundle(blob: bytes) -> Dict[str, str]:
+    """Zip → {rel_path: content}. SKILL.md contract: exactly one, at root.
+
+    Enforces:
+    - zip-slip guard (no '..', no leading '/', no '\\')
+    - macOS junk skipped (__MACOSX/, ._*)
+    - per-file ≤ MAX_FILE_BYTES, total ≤ MAX_TOTAL_BYTES, count ≤ MAX_FILES
+    - text-only entries (_is_text_file)
+    - UTF-8 decode (UnicodeDecodeError → SkillImportError)
+    - encrypted entries (RuntimeError from zf.read) → SkillImportError
+    - duplicate paths → SkillImportError
+    - exactly one SKILL.md at root → SkillImportError otherwise
+    - filenames ≤ MAX_FILENAME_CHARS
+    - BOM stripped on SKILL.md only (not sibling assets)
+    """
+    files: Dict[str, str] = {}
+    total = 0
+    skill_md_keys: List[str] = []
+    seen_keys: set = set()
+
+    with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            rel = info.filename.replace("\\", "/").lstrip("/")
+            parts = PurePosixPath(rel).parts
+            if ".." in parts or any(p == "" for p in parts) or len(rel) > MAX_FILENAME_CHARS:
+                raise SkillImportError(f"Unsafe or too-long path in zip: {rel!r}")
+            top = parts[0] if parts else ""
+            if top == "__MACOSX" or any(p.startswith("._") for p in parts):
+                continue
+            if rel in seen_keys:
+                raise SkillImportError(f"Duplicate entry in zip: {rel}")
+            seen_keys.add(rel)
+            if info.file_size > MAX_FILE_BYTES:
+                raise SkillImportError(f"File too large: {rel}")
+            total += info.file_size
+            if total > MAX_TOTAL_BYTES:
+                raise SkillImportError("Zip exceeds total size limit")
+            if not _is_text_file(rel):
+                raise SkillImportError(f"Non-text file in zip: {rel}")
+            try:
+                data = zf.read(info)
+            except RuntimeError as e:
+                raise SkillImportError(f"Encrypted or corrupt entry in zip: {rel}") from e
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise SkillImportError(f"File is not valid UTF-8: {rel}")
+            if PurePosixPath(rel).name.lower() == "skill.md":
+                if text.startswith("\ufeff"):
+                    text = text[1:]  # strip BOM only on SKILL.md
+                skill_md_keys.append(rel)
+            files[rel] = text
+
+    if not skill_md_keys:
+        raise SkillImportError("Zip must contain SKILL.md at the root")
+    if any("/" in k for k in skill_md_keys):
+        raise SkillImportError("SKILL.md must be at the root, not in a subfolder")
+    if len(skill_md_keys) > 1:
+        raise SkillImportError("Zip must contain exactly one SKILL.md at the root")
+    if len(files) > MAX_FILES:
+        raise SkillImportError(f"Zip has too many files (>{MAX_FILES})")
+    return files
