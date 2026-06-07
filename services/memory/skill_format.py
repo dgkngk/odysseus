@@ -442,3 +442,14 @@ class Skill:
 
 def _now_iso() -> str:
     return datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _skill_has_minimum_content(sk: "Skill") -> bool:
+    """True iff skill has ≥2 of: real name, description, when_to_use, procedure.
+
+    "real name" excludes the slugify fallback "skill" so we don't accept
+    a frontmatter-less file that lands on the default name.
+    """
+    real_name = bool(sk.name) and sk.name != "skill"
+    fields = [real_name, bool(sk.description), bool(sk.when_to_use), bool(sk.procedure)]
+    return sum(fields) >= 2

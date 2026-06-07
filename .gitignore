@@ -72,6 +72,7 @@ output.txt.txt
 !docs/**/*.jpg
 !docs/**/*.gif
 !docs/**/*.webp
+superpowers/
 
 # Reports and temp files
 reports/
@@ -82,6 +83,7 @@ research_data/
 
 # Internal dev/review notes — not for public repo
 dev-docs/
+codemap*
 # Windows-port working docs (local only, not for public repo)
 docs/windows-port/
 
