@@ -311,6 +311,8 @@ def parse_zip_bundle(blob: bytes) -> Dict[str, str]:
         for info in zf.infolist():
             if info.is_dir():
                 continue
+            if info.filename.startswith("/") or info.filename.startswith("\\"):
+                raise SkillImportError(f"Unsafe or too-long path in zip: {info.filename!r}")
             rel = info.filename.replace("\\", "/").lstrip("/")
             parts = PurePosixPath(rel).parts
             if ".." in parts or any(p == "" for p in parts) or len(rel) > MAX_FILENAME_CHARS:
@@ -344,10 +346,10 @@ def parse_zip_bundle(blob: bytes) -> Dict[str, str]:
 
     if not skill_md_keys:
         raise SkillImportError("Zip must contain SKILL.md at the root")
-    if any("/" in k for k in skill_md_keys):
-        raise SkillImportError("SKILL.md must be at the root, not in a subfolder")
     if len(skill_md_keys) > 1:
         raise SkillImportError("Zip must contain exactly one SKILL.md at the root")
+    if any("/" in k for k in skill_md_keys):
+        raise SkillImportError("SKILL.md must be at the root, not in a subfolder")
     if len(files) > MAX_FILES:
         raise SkillImportError(f"Zip has too many files (>{MAX_FILES})")
     return files
